@@ -508,6 +508,20 @@ fi
 
 echo "update conf $common_conf"
 sed -i ${txt}  "s#wds.linkis.server.version.*#wds.linkis.server.version=$LINKIS_SERVER_VERSION#g" $common_conf
+# crypt key used by session tickets (required by ServerConfiguration)
+# priority: LINKIS_CRYPT_KEY from linkis-env.sh > existing conf value > randomly generated
+crypt_conf_key=`grep -E "^wds\.linkis\.crypt\.key=" $common_conf | cut -d'=' -f2-`
+if [ -n "$LINKIS_CRYPT_KEY" ]; then
+  crypt_key_value=$LINKIS_CRYPT_KEY
+elif [ -n "$crypt_conf_key" ]; then
+  crypt_key_value=$crypt_conf_key
+else
+  crypt_key_value=`head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 32`
+  echo "WARN: wds.linkis.crypt.key auto-generated on this node, set LINKIS_CRYPT_KEY to the same value on all nodes of a cluster."
+fi
+sed -i ${txt}  "s#^\#wds\.linkis\.crypt\.key.*#wds.linkis.crypt.key=$crypt_key_value#g" $common_conf
+sed -i ${txt}  "s#^wds\.linkis\.crypt\.key.*#wds.linkis.crypt.key=$crypt_key_value#g" $common_conf
+grep -q "^wds\.linkis\.crypt\.key=" $common_conf || echo "wds.linkis.crypt.key=$crypt_key_value" >> $common_conf
 sed -i ${txt}  "s#wds.linkis.gateway.url.*#wds.linkis.gateway.url=http://$GATEWAY_INSTALL_IP:$GATEWAY_PORT#g" $common_conf
 sed -i ${txt}  "s#linkis.discovery.server-address.*#linkis.discovery.server-address=http://$DISCOVERY_SERVER_ADDRES#g" $common_conf
 if [[ 'postgresql' = "$dbType" ]];then
