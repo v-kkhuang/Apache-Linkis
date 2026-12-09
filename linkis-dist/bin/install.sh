@@ -184,13 +184,14 @@ echo "[HDFS_USER_ROOT_PATH] try to create directory"
      localRootDir=$HDFS_USER_ROOT_PATH
    if [[ $HDFS_USER_ROOT_PATH == file://* ]];then
      sed -i ${txt}  "s#wds.linkis.bml.is.hdfs.*#wds.linkis.bml.is.hdfs=false#g" $common_conf
-     sed -i ${txt}  "s#\#wds.linkis.bml.local.prefix.*#wds.linkis.bml.local.prefix=$HDFS_USER_ROOT_PATH#g" $common_conf
+     sed -i ${txt}  "s#\#wds.linkis.bml.local.prefix.*#wds.linkis.bml.local.prefix=${HDFS_USER_ROOT_PATH#file://}#g" $common_conf
      localRootDir=${HDFS_USER_ROOT_PATH#file://}
      echo "[HDFS_USER_ROOT_PATH] try to create local dir,cmd is: mkdir -p $localRootDir/$deployUser"
      mkdir -p $localRootDir/$deployUser
      sudo chmod -R 775 $localRootDir/$deployUser
    elif [[ $HDFS_USER_ROOT_PATH == hdfs://* ]];then
-     sed -i ${txt}  "s#\#wds.linkis.bml.hdfs.prefix.*#wds.linkis.bml.hdfs.prefix=$HDFS_USER_ROOT_PATH#g" $common_conf
+     # strip the scheme: BML server (HdfsResourceHelper/LocalResourceHelper) prepends hdfs:// or file:// itself
+     sed -i ${txt}  "s#\#wds.linkis.bml.hdfs.prefix.*#wds.linkis.bml.hdfs.prefix=${HDFS_USER_ROOT_PATH#hdfs://}#g" $common_conf
      localRootDir=${HDFS_USER_ROOT_PATH#hdfs://}
      echo "[HDFS_USER_ROOT_PATH] try to create hdfs dir,cmd is: hdfs dfs -mkdir -p $localRootDir/$deployUser"
      hdfs dfs -mkdir -p $localRootDir/$deployUser
@@ -442,6 +443,34 @@ else
   fi
 fi
 
+# SECURITY: Register the randomly generated tokens into linkis_mg_gateway_auth_token,
+# so that the token values written into conf files can pass gateway token auth.
+# INSERT IGNORE(mysql) / ON CONFLICT DO NOTHING(postgresql) keep re-runs idempotent.
+echo "======= SECURITY: Register generated tokens into linkis_mg_gateway_auth_token =========="
+auth_token_failed=0
+for auth_token_var in LINKIS_GATEWAY_TOKEN WS_SERVICE_TOKEN DSM_SERVICE_TOKEN DSS_SERVICE_TOKEN QUALITIS_SERVICE_TOKEN VALIDATOR_SERVICE_TOKEN CLI_SERVICE_TOKEN; do
+  auth_token_value=${!auth_token_var}
+  if [ -z "$auth_token_value" ];then
+    continue
+  fi
+  if [[ 'postgresql' = "$dbType" ]];then
+    auth_token_result=`PGPASSWORD=$PG_PASSWORD PGOPTIONS="--search_path=$PG_SCHEMA" psql -h $PG_HOST -p $PG_PORT -U $PG_USER -d $PG_DB -c "INSERT INTO linkis_mg_gateway_auth_token(token_name,legal_users,legal_hosts,business_owner,create_time,update_time,elapse_day,update_by) VALUES ('$auth_token_value','*','*','BDP',CURRENT_DATE,CURRENT_DATE,-1,'LINKIS') ON CONFLICT (token_name) DO NOTHING;" 2>&1`
+  else
+    auth_token_result=`mysql -h$MYSQL_HOST -P$MYSQL_PORT -u$MYSQL_USER -p$MYSQL_PASSWORD -D$MYSQL_DB --default-character-set=utf8 -e "INSERT IGNORE INTO linkis_mg_gateway_auth_token(token_name,legal_users,legal_hosts,business_owner,create_time,update_time,elapse_day,update_by) VALUES ('$auth_token_value','*','*','BDP',curdate(),curdate(),-1,'LINKIS');" 2>&1`
+  fi
+  if [[ $? -ne 0 || $auth_token_result =~ "ERROR" ]];then
+    auth_token_failed=$((auth_token_failed+1))
+    echo "${RED}Error${NC}: failed to register token ${auth_token_var} into linkis_mg_gateway_auth_token:"
+    echo "$auth_token_result"
+  else
+    echo "Registered token ${auth_token_var} into linkis_mg_gateway_auth_token."
+  fi
+done
+if [[ $auth_token_failed -gt 0 ]];then
+  echo "WARNING: $auth_token_failed generated token(s) failed to register, services using them may fail gateway token authentication."
+  echo "Please register them manually via admin console(basedata-manager/gateway-auth-token)."
+fi
+
 #Deal special symbol '#'
 HIVE_META_PASSWORD=$(echo ${HIVE_META_PASSWORD//'#'/'\#'})
 
@@ -519,9 +548,21 @@ else
   crypt_key_value=`head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 32`
   echo "WARN: wds.linkis.crypt.key auto-generated on this node, set LINKIS_CRYPT_KEY to the same value on all nodes of a cluster."
 fi
+# SECURITY: never write an empty key - retry with an alternate generator if the
+# primary pipeline failed (e.g. /dev/urandom or base64 unavailable), else abort.
+if [ -z "$crypt_key_value" ]; then
+  crypt_key_value=`head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'`
+fi
+if [ -z "$crypt_key_value" ]; then
+  echoErrMsgAndExit "generate wds.linkis.crypt.key: no random source available, please check /dev/urandom, base64, od, or set LINKIS_CRYPT_KEY in linkis-env.sh"
+fi
 sed -i ${txt}  "s#^\#wds\.linkis\.crypt\.key.*#wds.linkis.crypt.key=$crypt_key_value#g" $common_conf
 sed -i ${txt}  "s#^wds\.linkis\.crypt\.key.*#wds.linkis.crypt.key=$crypt_key_value#g" $common_conf
 grep -q "^wds\.linkis\.crypt\.key=" $common_conf || echo "wds.linkis.crypt.key=$crypt_key_value" >> $common_conf
+# SECURITY: fail fast unless an active wds.linkis.crypt.key with at least 16 chars landed in conf
+if ! grep -qE "^wds\.linkis\.crypt\.key=.{16,}" $common_conf; then
+  echoErrMsgAndExit "write wds.linkis.crypt.key into $common_conf: value missing or shorter than 16 chars"
+fi
 sed -i ${txt}  "s#wds.linkis.gateway.url.*#wds.linkis.gateway.url=http://$GATEWAY_INSTALL_IP:$GATEWAY_PORT#g" $common_conf
 sed -i ${txt}  "s#linkis.discovery.server-address.*#linkis.discovery.server-address=http://$DISCOVERY_SERVER_ADDRES#g" $common_conf
 if [[ 'postgresql' = "$dbType" ]];then
